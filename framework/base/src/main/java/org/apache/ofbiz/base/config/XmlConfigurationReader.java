@@ -20,6 +20,7 @@ package org.apache.ofbiz.base.config;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
@@ -30,11 +31,12 @@ import javax.xml.xpath.XPathFactory;
 import org.apache.ofbiz.base.util.Debug;
 import org.apache.ofbiz.base.util.UtilGenerics;
 import org.apache.ofbiz.base.util.UtilXml;
+import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 
 public class XmlConfigurationReader implements ConfigurationReaderInterface {
     public static final String MODULE = XmlConfigurationReader.class.getName();
-    private static final List<String> ALLOWED_ROOT_ELEMENT_NAMES = List.of("entity-config", "service-config");
+    private static final List<String> ALLOWED_ROOT_ELEMENT_NAMES = List.of("entity-config", "service-config", "ofbiz-component", "ofbiz-components");
     private Element rootElement;
     private XPath xPath;
 
@@ -44,6 +46,46 @@ public class XmlConfigurationReader implements ConfigurationReaderInterface {
     public XmlConfigurationReader(String resourceName) {
         this.rootElement = XmlFileReader.read(resourceName);
         this.xPath = XPathFactory.newInstance().newXPath();
+    }
+
+    /**
+     * Create a XmlConfigurationReader object reading the XML file at {@code url}. Used for resources that do not
+     * live on the classpath under a simple name, like the {@code ofbiz-component.xml} files of components, which
+     * are read from their root location on the file system.
+     *
+     * @param url the URL of the XML file to read
+     */
+    public XmlConfigurationReader(URL url) {
+        this.rootElement = XmlFileReader.readUrl(url);
+        this.xPath = XPathFactory.newInstance().newXPath();
+    }
+
+    /**
+     * Create a XmlConfigurationReader object on an already parsed root element.
+     *
+     * @param rootElement the root element to use
+     */
+    public XmlConfigurationReader(Element rootElement) {
+        this.rootElement = rootElement;
+        this.xPath = XPathFactory.newInstance().newXPath();
+    }
+
+    /**
+     * Creates a reader on an empty document whose root element is named {@code rootElementName}. Used for virtual
+     * resources (e.g. the component list) that only exist through configuration overload and have no XML file.
+     *
+     * @param rootElementName the name of the root element of the empty document
+     * @return a reader on an empty document
+     */
+    public static XmlConfigurationReader empty(String rootElementName) {
+        try {
+            Document document = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder().newDocument();
+            Element root = document.createElement(rootElementName);
+            document.appendChild(root);
+            return new XmlConfigurationReader(root);
+        } catch (javax.xml.parsers.ParserConfigurationException e) {
+            throw new RuntimeException(e);
+        }
     }
 
     @Override

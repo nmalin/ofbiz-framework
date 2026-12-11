@@ -68,6 +68,30 @@ public interface ConfigurationInterface {
     <T> T getValue(Map<String, Object> configObject, String key, Class<T> targetClass, T defaultValue);
 
     /**
+     * Registers a reader for a resource name, so that {@code resourceName} no longer resolves to the classpath
+     * resource of the same name but to the given reader. Used for resources that live outside the classpath, like
+     * the {@code ofbiz-component.xml} files of components (registered under a logical name such as
+     * {@code ofbiz-component.<componentName>.xml}) or virtual resources that only exist through config overload.
+     *
+     * @param resourceName the logical name of the resource
+     * @param reader       the reader to use for this resource
+     */
+    default void registerResourceReader(String resourceName, ConfigurationReaderInterface reader) {
+    }
+
+    /**
+     * Checks whether a HOCON config path exists for the given resource and xPath/childElementName.
+     *
+     * @param resourceName     the name of the resource (eg: 'entityengine')
+     * @param xPath            the xPath of the parent elements
+     * @param childElementName the name of the child element
+     * @return true if the path exists in the loaded HOCON config overload
+     */
+    default boolean hasConfigPath(String resourceName, String xPath, String childElementName) {
+        return false;
+    }
+
+    /**
      * Clears the configuration cache
      */
     void clearCache();

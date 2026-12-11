@@ -24,11 +24,14 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import javax.xml.parsers.ParserConfigurationException;
 
+import org.apache.ofbiz.base.config.AbstractConfigElement;
+import org.apache.ofbiz.base.config.AbstractXmlConfigGetter;
 import org.apache.ofbiz.base.util.UtilGenerics;
 import org.apache.ofbiz.base.util.UtilURL;
 import org.apache.ofbiz.base.util.UtilXml;
@@ -54,9 +57,88 @@ public final class ComponentLoaderConfig {
 
     public static final String COMPONENT_LOAD_XML_FILENAME = "component-load.xml";
 
+    /**
+     * Logical name of the virtual resource listing the components declared only through the HOCON config overload.
+     * There is no such XML file on the classpath; the entries come from the HOCON path
+     * {@code ofbiz-components.ofbiz-components.component}.
+     */
+    public static final String COMPONENTS_LIST_XML_FILENAME = "ofbiz-components.xml";
+
     public enum ComponentType { SINGLE_COMPONENT, COMPONENT_DIRECTORY }
 
     private ComponentLoaderConfig() { }
+
+    /**
+     * Config getter for the virtual {@code ofbiz-components.xml} resource, listing components declared only
+     * through the HOCON config overload (no XML file on the classpath).
+     */
+    public static final class ComponentListGetter extends AbstractXmlConfigGetter {
+        public static final String ROOT_X_PATH = "/ofbiz-components";
+        private static final ComponentListGetter INSTANCE = new ComponentListGetter();
+
+        public ComponentListGetter() {
+            super(COMPONENTS_LIST_XML_FILENAME, ROOT_X_PATH);
+        }
+
+        public static ComponentListGetter getInstance() {
+            return INSTANCE;
+        }
+    }
+
+    /**
+     * An object that models a {@code <component>} entry of the virtual {@code ofbiz-components.xml} resource,
+     * declaring a whole component through the HOCON config overload (name and root-location attributes).
+     */
+    public static final class ComponentDefInfo extends AbstractConfigElement {
+        public static final String ELEMENT_NAME = "component";
+        public static final String ELEMENT_FIELD_ID_NAME = "name";
+
+        private final String name;
+        private final String rootLocation;
+        private final boolean enabled;
+
+        private ComponentDefInfo(Map<String, Object> configMap, String xPath) {
+            String name = asString(configMap.get(ELEMENT_FIELD_ID_NAME));
+            this.name = !name.isEmpty() ? name : getNameFromXPath(xPath);
+            this.rootLocation = asString(configMap.get("root-location"));
+            String enabledValue = asString(configMap.get("enabled"));
+            this.enabled = enabledValue.isEmpty() || "true".equalsIgnoreCase(enabledValue);
+        }
+
+        public static ComponentDefInfo loadFromXml(Element element, String xPathParent) {
+            Map<String, Object> configMap = new LinkedHashMap<>();
+            configMap.put(ELEMENT_FIELD_ID_NAME, element.getAttribute(ELEMENT_FIELD_ID_NAME));
+            configMap.put("root-location", element.getAttribute("root-location"));
+            configMap.put("enabled", element.getAttribute("enabled"));
+            return new ComponentDefInfo(configMap,
+                    xPathParent + "/" + ELEMENT_NAME + "[@name='" + element.getAttribute("name") + "']");
+        }
+
+        public static ComponentDefInfo loadFromConfig(Map<String, Object> configMap, String xPath) {
+            return new ComponentDefInfo(configMap, xPath);
+        }
+
+        private static String asString(Object value) {
+            return value == null ? "" : String.valueOf(value);
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public String getRootLocation() {
+            return rootLocation;
+        }
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        @Override
+        public boolean allowMultipleSources() {
+            return false;
+        }
+    }
 
     /**
      * Provides the list of root directory components defined in the classpath.

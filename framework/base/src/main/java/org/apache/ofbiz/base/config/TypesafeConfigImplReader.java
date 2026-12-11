@@ -331,6 +331,20 @@ public class TypesafeConfigImplReader implements ConfigurationReaderInterface {
     }
 
     /**
+     * Checks whether the HOCON value at {@code resourceName/xPath/childElementName} is a list (each list entry is
+     * then a whole element) rather than an object keyed by element name.
+     *
+     * @param resourceName     the name of the resource (eg: 'entityengine')
+     * @param xPath            the xPath of the parent elements
+     * @param childElementName the name of the child element
+     * @return true if the path exists and holds a list
+     */
+    public boolean isConfigPathAList(String resourceName, String xPath, String childElementName) {
+        String confPath = convertToConfigPath(resourceName, xPath.concat("/" + childElementName));
+        return globalConfig.hasPath(confPath) && globalConfig.getValue(confPath).valueType() == ConfigValueType.LIST;
+    }
+
+    /**
      * Convert an XML xPath to Hocon syntax by doing the followings :
      * <ul>
      *     <li>Replace all {@code /} by {@code .}</li>
@@ -349,10 +363,12 @@ public class TypesafeConfigImplReader implements ConfigurationReaderInterface {
             if (UtilValidate.isEmpty(resourceName)) {
                 return convertToConfigPath(path);
             }
-            return (resourceName.contains(".")
+            String resourcePath = resourceName.contains(".")
                     ? resourceName.substring(0, resourceName.lastIndexOf('.'))
-                    : resourceName)
-                    + "." + convertToConfigPath(path);
+                    : resourceName;
+            // Quote the resource segment so that dots inside the resource name (e.g. the component name in
+            // 'ofbiz-component.my-component.xml') are not treated as path separators when the path is resolved.
+            return '"' + resourcePath + '"' + "." + convertToConfigPath(path);
         } catch (XPathExpressionException e) {
             throw new RuntimeException(e);
         }

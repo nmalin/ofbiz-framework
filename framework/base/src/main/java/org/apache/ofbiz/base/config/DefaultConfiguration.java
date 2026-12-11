@@ -155,6 +155,16 @@ public class DefaultConfiguration implements ConfigurationInterface {
         return CONFIGURATION_TYPE.putIfAbsentAndGet(resourceName, readerToUse);
     }
 
+    @Override
+    public void registerResourceReader(String resourceName, ConfigurationReaderInterface reader) {
+        CONFIGURATION_TYPE.putIfAbsentAndGet(resourceName, reader);
+    }
+
+    @Override
+    public boolean hasConfigPath(String resourceName, String xPath, String childElementName) {
+        return typesafeConfReader != null && typesafeConfReader.hasConfigPath(resourceName, xPath, childElementName);
+    }
+
     /**
      * Empty all config cache
      */
@@ -198,7 +208,11 @@ public class DefaultConfiguration implements ConfigurationInterface {
                     allowMultipleSources = (boolean) multipleSourceGetter.invoke(object);
                 }
             }
-            if (!allowMultipleSources) {
+            if (!allowMultipleSources
+                    || (elements.isEmpty() && typesafeConfReader.isConfigPathAList(resourceName, xPath, childElementName))) {
+                // A HOCON list holds whole elements (one per entry). It fully defines the element list when the
+                // element declares allowMultipleSources=false, or when there is no XML element to merge with
+                // (e.g. a component defined only through the config overload).
                 return collectFromHocon(resourceName, xPath, targetClass, childElementName);
             }
             objectMap.putAll(collectMapFromHocon(resourceName, xPath, targetClass, childElementName, objectMap.keySet()));

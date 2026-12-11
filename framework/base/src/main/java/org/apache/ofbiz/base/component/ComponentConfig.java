@@ -36,6 +36,11 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.apache.ofbiz.base.config.AbstractConfigElement;
+import org.apache.ofbiz.base.config.ConfigurationFactory;
+import org.apache.ofbiz.base.config.ConfigurationInterface;
+import org.apache.ofbiz.base.config.XmlConfigurationReader;
+import org.apache.ofbiz.base.config.XmlFileReader;
 import org.apache.ofbiz.base.container.ContainerConfig;
 import org.apache.ofbiz.base.location.FlexibleLocation;
 import org.apache.ofbiz.base.util.Assert;
@@ -48,7 +53,6 @@ import org.apache.ofbiz.base.util.UtilValidate;
 import org.apache.ofbiz.base.util.UtilXml;
 import org.apache.ofbiz.base.util.cache.CacheDeclaration;
 import org.apache.ofbiz.base.util.cache.CachePolicy;
-import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 
 /**
@@ -444,46 +448,104 @@ public final class ComponentConfig {
      */
     private ComponentConfig(String globalName, String rootLocation) throws ComponentException {
         this.rootLocation = Paths.get(rootLocation.replace('\\', '/')).normalize().toAbsolutePath();
-        if (Files.notExists(this.rootLocation)) {
-            throw new ComponentException("The component root location does not exist: " + rootLocation);
-        } else if (!Files.isDirectory(this.rootLocation)) {
-            throw new ComponentException("The component root location is not a directory: " + rootLocation);
-        }
         String xmlFilename = this.rootLocation.resolve(OFBIZ_COMPONENT_XML_FILENAME).toString();
         URL xmlUrl = UtilURL.fromFilename(xmlFilename);
-        if (xmlUrl == null) {
+        Element componentElement = null;
+        String xmlName = UtilValidate.isNotEmpty(globalName) ? globalName : null;
+        if (xmlUrl != null) {
+            try {
+                componentElement = XmlFileReader.readUrl(xmlUrl);
+            } catch (RuntimeException e) {
+                throw new ComponentException("Error reading the component config file: " + xmlUrl, e);
+            }
+            xmlName = componentElement.getAttribute("name");
+        }
+        ConfigurationInterface config = ConfigurationFactory.getInstance();
+        if (UtilValidate.isEmpty(xmlName)) {
             throw new ComponentException("Could not find the " + OFBIZ_COMPONENT_XML_FILENAME
                     + " configuration file in the component root location: " + rootLocation);
         }
-        Element componentElement = null;
-        try {
-            Document ofbizComponentDocument = UtilXml.readXmlDocument(xmlUrl, true);
-            componentElement = ofbizComponentDocument.getDocumentElement();
-        } catch (Exception e) {
-            throw new ComponentException("Error reading the component config file: " + xmlUrl, e);
+        // Register the component file under a logical resource name so that it can be overloaded through the
+        // HOCON config overload mechanism (path ofbiz-component.<componentName>.ofbiz-component...).
+        String resourceName = ComponentConfigGetter.resourceNameFor(xmlName);
+        if (componentElement != null) {
+            if (Files.notExists(this.rootLocation)) {
+                throw new ComponentException("The component root location does not exist: " + rootLocation);
+            } else if (!Files.isDirectory(this.rootLocation)) {
+                throw new ComponentException("The component root location is not a directory: " + rootLocation);
+            }
+            config.registerResourceReader(resourceName, new XmlConfigurationReader(xmlUrl));
+        } else if (config.hasConfigPath(resourceName, ComponentConfigGetter.ROOT_X_PATH, "name")) {
+            // Component defined only through the HOCON config overload: use an empty XML document as base source.
+            config.registerResourceReader(resourceName, XmlConfigurationReader.empty("ofbiz-component"));
+        } else {
+            throw new ComponentException("Could not find the " + OFBIZ_COMPONENT_XML_FILENAME
+                    + " configuration file in the component root location: " + rootLocation);
         }
-
-        componentName = componentElement.getAttribute("name");
-        enabled = "true".equalsIgnoreCase(componentElement.getAttribute("enabled"));
+        ComponentConfigGetter getter = ComponentConfigGetter.forComponent(xmlName);
+        componentName = getter.getValue(ComponentConfigGetter.ROOT_X_PATH + "/@name", xmlName, String.class);
+        String xmlEnabled = componentElement == null ? "" : componentElement.getAttribute("enabled");
+        String enabledAttribute = getter.getValue(ComponentConfigGetter.ROOT_X_PATH + "/@enabled",
+                xmlEnabled.isEmpty() ? "true" : xmlEnabled, String.class);
+        enabled = "true".equalsIgnoreCase(enabledAttribute);
         this.globalName = UtilValidate.isEmpty(globalName) ? componentName : globalName;
-        dependsOnInfos = collectElements(componentElement, "depends-on", (c, e) -> e.getAttribute("component-name"));
-        classpathInfos = collectElements(componentElement, "classpath", ClasspathInfo::new);
-        entityResourceInfos = collectElements(componentElement, "entity-resource", EntityResourceInfo::new);
-        serviceResourceInfos = collectElements(componentElement, "service-resource", ServiceResourceInfo::new);
-        testSuiteInfos = collectElements(componentElement, "test-suite", TestSuiteInfo::new);
-        keystoreInfos = collectElements(componentElement, "keystore", KeystoreInfo::new);
-        webappInfos = collectElements(componentElement, "webapp", WebappInfo::new);
-        uelMappings = collectElements(componentElement, "uel-mapping", UelMappingInfo::new);
-        cacheInfos = collectElements(componentElement, "cache", CacheInfo::new);
-        resourceLoaderInfos = UtilXml.childElementList(componentElement, "resource-loader").stream()
-                .map(ResourceLoaderInfo::new)
+        dependsOnInfos = Collections.unmodifiableList(
+                collectConfigElements(getter, componentElement, DependsOnInfo.class).stream()
+                        .map(DependsOnInfo::getComponentName)
+                        .collect(Collectors.toList()));
+        List<ClasspathInfo> classpathList = new ArrayList<>();
+        for (ClasspathInfo classpathInfo : collectConfigElements(getter, componentElement, ClasspathInfo.class)) {
+            try {
+                classpathInfo.bindAndValidate(this);
+                classpathList.add(classpathInfo);
+            } catch (IllegalArgumentException e) {
+                Debug.logWarning("Ignoring an invalid <classpath> element of component [" + getGlobalName()
+                        + "]: " + e.getMessage(), MODULE);
+            }
+        }
+        classpathInfos = Collections.unmodifiableList(classpathList);
+        entityResourceInfos = bindAll(collectConfigElements(getter, componentElement, EntityResourceInfo.class));
+        serviceResourceInfos = bindAll(collectConfigElements(getter, componentElement, ServiceResourceInfo.class));
+        testSuiteInfos = bindAll(collectConfigElements(getter, componentElement, TestSuiteInfo.class));
+        keystoreInfos = bindAll(collectConfigElements(getter, componentElement, KeystoreInfo.class));
+        uelMappings = bindAll(collectConfigElements(getter, componentElement, UelMappingInfo.class));
+        cacheInfos = Collections.unmodifiableList(collectConfigElements(getter, componentElement, CacheInfo.class));
+        resourceLoaderInfos = collectConfigElements(getter, componentElement, ResourceLoaderInfo.class).stream()
                 .collect(Collectors.collectingAndThen(
-                        Collectors.toMap(rli -> rli.name, rli -> rli),
+                        Collectors.toMap(ResourceLoaderInfo::getName, rli -> rli),
                         Collections::unmodifiableMap));
-        configurations = ContainerConfig.getConfigurations(componentElement);
+        webappInfos = componentElement == null
+                ? Collections.emptyList()
+                : collectElements(componentElement, "webapp", WebappInfo::new);
+        configurations = componentElement == null
+                ? Collections.emptyList()
+                : ContainerConfig.getConfigurations(componentElement);
         if (Debug.verboseOn()) {
             Debug.logVerbose("Read component config : [" + rootLocation + "]", MODULE);
         }
+    }
+
+    /**
+     * Collects the child elements of the component root element through the config overload mechanism: elements are
+     * read from the XML file and merged with (or replaced by) the HOCON config overload when present.
+     *
+     * @param getter           the config getter of this component
+     * @param componentElement the XML root element, or {@code null} for a component defined only through config overload
+     * @param targetClass      the class of the child elements to collect
+     * @return the list of collected elements
+     */
+    private <T extends AbstractConfigElement> List<T> collectConfigElements(ComponentConfigGetter getter,
+                                                                            Element componentElement, Class<T> targetClass) {
+        return getter.getSubElementsAsListEntries(ComponentConfigGetter.ROOT_X_PATH, componentElement, targetClass);
+    }
+
+    private <T extends ResourceInfo> List<T> bindAll(List<T> infos) {
+        infos.forEach(info -> info.bind(this));
+        return Collections.unmodifiableList(infos);
+    }
+
+    private static String asString(Object value) {
+        return value == null ? "" : String.valueOf(value);
     }
 
     /**
@@ -670,16 +732,41 @@ public final class ComponentConfig {
      * An object that models the <code>&lt;classpath&gt;</code> element.
      * @see <code>ofbiz-component.xsd</code>
      */
-    public static final class ClasspathInfo {
-        private final ComponentConfig componentConfig;
+    public static final class ClasspathInfo extends AbstractConfigElement {
+        public static final String ELEMENT_NAME = "classpath";
+
+        private ComponentConfig componentConfig;
         private final Type type;
         private final Path location;
 
-        private ClasspathInfo(ComponentConfig componentConfig, Element element) {
+        private ClasspathInfo(Element element, String xPathParent) {
+            this.type = Type.of(element.getAttribute("type"));
             String loc = element.getAttribute("location").replace('\\', '/');
-            Path location = Paths.get(loc.startsWith("/") ? loc.substring(1) : loc).normalize();
+            this.location = Paths.get(loc.startsWith("/") ? loc.substring(1) : loc).normalize();
+        }
+
+        private ClasspathInfo(Map<String, Object> configMap, String xPath) {
+            this.type = Type.of(asString(configMap.get("type")));
+            String loc = asString(configMap.get("location")).replace('\\', '/');
+            this.location = Paths.get(loc.startsWith("/") ? loc.substring(1) : loc).normalize();
+        }
+
+        public static ClasspathInfo loadFromXml(Element element, String xPathParent) {
+            return new ClasspathInfo(element, xPathParent);
+        }
+
+        public static ClasspathInfo loadFromConfig(Map<String, Object> configMap, String xPath) {
+            return new ClasspathInfo(configMap, xPath);
+        }
+
+        /**
+         * Binds this classpath to its component and validates the location against the component root location.
+         *
+         * @param componentConfig the component owning this classpath
+         */
+        private void bindAndValidate(ComponentConfig componentConfig) {
+            this.componentConfig = componentConfig;
             Path fullLocation = componentConfig.rootLocation().resolve(location);
-            Type type = Type.of(element.getAttribute("type"));
             switch (type) {
             case DIR:
                 if (!Files.isDirectory(fullLocation)) {
@@ -694,10 +781,6 @@ public final class ComponentConfig {
                 }
                 break;
             }
-
-            this.componentConfig = componentConfig;
-            this.type = type;
-            this.location = location;
         }
 
         public ComponentConfig componentConfig() {
@@ -710,6 +793,16 @@ public final class ComponentConfig {
 
         public Path location() {
             return componentConfig.rootLocation().resolve(location);
+        }
+
+        @Override
+        public String getName() {
+            return type + ":" + location;
+        }
+
+        @Override
+        public boolean allowMultipleSources() {
+            return false;
         }
 
         public enum Type {
@@ -806,21 +899,84 @@ public final class ComponentConfig {
     }
 
     /**
+     * An object that models the <code>&lt;depends-on&gt;</code> element.
+     * @see <code>ofbiz-component.xsd</code>
+     */
+    public static final class DependsOnInfo extends AbstractConfigElement {
+        public static final String ELEMENT_NAME = "depends-on";
+        public static final String ELEMENT_FIELD_ID_NAME = "component-name";
+
+        private final String componentName;
+
+        private DependsOnInfo(Element element, String xPathParent) {
+            this.componentName = element.getAttribute(ELEMENT_FIELD_ID_NAME);
+        }
+
+        private DependsOnInfo(Map<String, Object> configMap, String xPath) {
+            String name = asString(configMap.get(ELEMENT_FIELD_ID_NAME));
+            this.componentName = !name.isEmpty() ? name : getNameFromXPath(xPath);
+        }
+
+        public static DependsOnInfo loadFromXml(Element element, String xPathParent) {
+            return new DependsOnInfo(element, xPathParent);
+        }
+
+        public static DependsOnInfo loadFromConfig(Map<String, Object> configMap, String xPath) {
+            return new DependsOnInfo(configMap, xPath);
+        }
+
+        public String getComponentName() {
+            return componentName;
+        }
+
+        @Override
+        public String getName() {
+            return componentName;
+        }
+
+        @Override
+        public boolean allowMultipleSources() {
+            return false;
+        }
+    }
+
+    /**
      * An object that models the <code>&lt;entity-resource&gt;</code> element.
      * @see <code>ofbiz-component.xsd</code>
      */
     public static final class EntityResourceInfo extends ResourceInfo {
+        public static final String ELEMENT_NAME = "entity-resource";
+
         private final String type;
         private final String readerName;
+
+        private EntityResourceInfo(Element element, String xPathParent) {
+            super(element, xPathParent);
+            this.type = element.getAttribute("type");
+            this.readerName = element.getAttribute("reader-name");
+        }
+
+        private EntityResourceInfo(Map<String, Object> configMap, String xPath) {
+            super(configMap, xPath);
+            this.type = asString(configMap.get("type"));
+            this.readerName = asString(configMap.get("reader-name"));
+        }
+
+        public static EntityResourceInfo loadFromXml(Element element, String xPathParent) {
+            return new EntityResourceInfo(element, xPathParent);
+        }
+
+        public static EntityResourceInfo loadFromConfig(Map<String, Object> configMap, String xPath) {
+            return new EntityResourceInfo(configMap, xPath);
+        }
 
         public String getReaderName() {
             return readerName;
         }
 
-        private EntityResourceInfo(ComponentConfig componentConfig, Element element) {
-            super(componentConfig, element);
-            this.type = element.getAttribute("type");
-            this.readerName = element.getAttribute("reader-name");
+        @Override
+        public String getName() {
+            return readerName + ":" + getLocation();
         }
     }
 
@@ -829,15 +985,44 @@ public final class ComponentConfig {
      * @see <code>ofbiz-component.xsd</code>
      */
     public static final class UelMappingInfo extends ResourceInfo {
+        public static final String ELEMENT_NAME = "uel-mapping";
+
+        private final String name;
         private final String className;
 
-        private UelMappingInfo(ComponentConfig componentConfig, Element element) {
-            super(componentConfig, element);
+        private UelMappingInfo(Element element, String xPathParent) {
+            super(element, xPathParent);
+            this.name = element.getAttribute("name");
             this.className = element.getAttribute("class-name");
+        }
+
+        private UelMappingInfo(Map<String, Object> configMap, String xPath) {
+            super(configMap, xPath);
+            String name = asString(configMap.get("name"));
+            this.name = !name.isEmpty() ? name : getNameFromXPath(xPath);
+            this.className = asString(configMap.get("class-name"));
+        }
+
+        public static UelMappingInfo loadFromXml(Element element, String xPathParent) {
+            return new UelMappingInfo(element, xPathParent);
+        }
+
+        public static UelMappingInfo loadFromConfig(Map<String, Object> configMap, String xPath) {
+            return new UelMappingInfo(configMap, xPath);
         }
 
         public String getClassName() {
             return this.className;
+        }
+
+        @Override
+        public String getName() {
+            return name;
+        }
+
+        @Override
+        public boolean allowMultipleSources() {
+            return true;
         }
     }
 
@@ -845,23 +1030,44 @@ public final class ComponentConfig {
      * An object that models the <code>&lt;cache&gt;</code> element.
      * @see <code>ofbiz-component.xsd</code>
      */
-    public static final class CacheInfo {
+    public static final class CacheInfo extends AbstractConfigElement {
+        public static final String ELEMENT_NAME = "cache";
+
         private final CacheDeclaration declaration;
 
-        private CacheInfo(ComponentConfig componentConfig, Element element) {
-            String name = element.getAttribute("name");
-            String namePrefix = element.getAttribute("name-prefix");
-            if (name.isEmpty() == namePrefix.isEmpty()) {
-                throw new IllegalArgumentException("A <cache> element of component [" + componentConfig.getGlobalName()
-                        + "] must have exactly one of the name and name-prefix attributes");
-            }
-            this.declaration = new CacheDeclaration(name.isEmpty() ? namePrefix : name, name.isEmpty(),
-                    longAttribute(element, "max-size"), longAttribute(element, "expire-time"),
-                    booleanAttribute(element, "soft-values"), CachePolicy.fromAttribute(element.getAttribute("policy")));
+        private CacheInfo(Element element, String xPathParent) {
+            this.declaration = buildDeclaration(element.getAttribute("name"), element.getAttribute("name-prefix"),
+                    longAttribute(element.getAttribute("max-size"), "max-size"),
+                    longAttribute(element.getAttribute("expire-time"), "expire-time"),
+                    booleanAttribute(element.getAttribute("soft-values")),
+                    CachePolicy.fromAttribute(element.getAttribute("policy")));
         }
 
-        private static Long longAttribute(Element element, String attributeName) {
-            String value = element.getAttribute(attributeName);
+        private CacheInfo(Map<String, Object> configMap, String xPath) {
+            this.declaration = buildDeclaration(asString(configMap.get("name")), asString(configMap.get("name-prefix")),
+                    longValue(configMap.get("max-size"), "max-size"),
+                    longValue(configMap.get("expire-time"), "expire-time"),
+                    booleanValue(configMap.get("soft-values")),
+                    CachePolicy.fromAttribute(asString(configMap.get("policy"))));
+        }
+
+        public static CacheInfo loadFromXml(Element element, String xPathParent) {
+            return new CacheInfo(element, xPathParent);
+        }
+
+        public static CacheInfo loadFromConfig(Map<String, Object> configMap, String xPath) {
+            return new CacheInfo(configMap, xPath);
+        }
+
+        private static CacheDeclaration buildDeclaration(String name, String namePrefix, Long maxSize, Long expireTime,
+                                                         Boolean softValues, CachePolicy policy) {
+            if (name.isEmpty() == namePrefix.isEmpty()) {
+                throw new IllegalArgumentException("A <cache> element must have exactly one of the name and name-prefix attributes");
+            }
+            return new CacheDeclaration(name.isEmpty() ? namePrefix : name, name.isEmpty(), maxSize, expireTime, softValues, policy);
+        }
+
+        private static Long longAttribute(String value, String attributeName) {
             if (value.isEmpty()) {
                 return null;
             }
@@ -873,13 +1079,38 @@ public final class ComponentConfig {
             }
         }
 
-        private static Boolean booleanAttribute(Element element, String attributeName) {
-            String value = element.getAttribute(attributeName);
+        private static Long longValue(Object value, String attributeName) {
+            if (value == null) {
+                return null;
+            }
+            try {
+                return Long.valueOf(String.valueOf(value).trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("The " + attributeName + " of a <cache> element is not a number: "
+                        + value, e);
+            }
+        }
+
+        private static Boolean booleanAttribute(String value) {
             return value.isEmpty() ? null : Boolean.valueOf(value);
+        }
+
+        private static Boolean booleanValue(Object value) {
+            return value == null ? null : Boolean.valueOf(String.valueOf(value));
         }
 
         public CacheDeclaration getDeclaration() {
             return declaration;
+        }
+
+        @Override
+        public String getName() {
+            return declaration.name();
+        }
+
+        @Override
+        public boolean allowMultipleSources() {
+            return false;
         }
     }
 
@@ -888,19 +1119,39 @@ public final class ComponentConfig {
      * @see <code>ofbiz-component.xsd</code>
      */
     public static final class KeystoreInfo extends ResourceInfo {
+        public static final String ELEMENT_NAME = "keystore";
+
         private final String name;
         private final String type;
         private final String password;
         private final boolean isCertStore;
         private final boolean isTrustStore;
 
-        private KeystoreInfo(ComponentConfig componentConfig, Element element) {
-            super(componentConfig, element);
+        private KeystoreInfo(Element element, String xPathParent) {
+            super(element, xPathParent);
             this.name = element.getAttribute("name");
             this.type = element.getAttribute("type");
             this.password = element.getAttribute("password");
             this.isCertStore = "true".equalsIgnoreCase(element.getAttribute("is-certstore"));
             this.isTrustStore = "true".equalsIgnoreCase(element.getAttribute("is-truststore"));
+        }
+
+        private KeystoreInfo(Map<String, Object> configMap, String xPath) {
+            super(configMap, xPath);
+            String name = asString(configMap.get("name"));
+            this.name = !name.isEmpty() ? name : getNameFromXPath(xPath);
+            this.type = asString(configMap.get("type"));
+            this.password = asString(configMap.get("password"));
+            this.isCertStore = Boolean.parseBoolean(asString(configMap.get("is-certstore")));
+            this.isTrustStore = Boolean.parseBoolean(asString(configMap.get("is-truststore")));
+        }
+
+        public static KeystoreInfo loadFromXml(Element element, String xPathParent) {
+            return new KeystoreInfo(element, xPathParent);
+        }
+
+        public static KeystoreInfo loadFromConfig(Map<String, Object> configMap, String xPath) {
+            return new KeystoreInfo(configMap, xPath);
         }
 
         public KeyStore getKeyStore() {
@@ -932,17 +1183,35 @@ public final class ComponentConfig {
         public boolean isTrustStore() {
             return isTrustStore;
         }
+
+        @Override
+        public boolean allowMultipleSources() {
+            return true;
+        }
     }
 
-    public abstract static class ResourceInfo {
-        private final ComponentConfig componentConfig;
+    public abstract static class ResourceInfo extends AbstractConfigElement {
+        private ComponentConfig componentConfig;
         private final String loader;
         private final String location;
 
-        ResourceInfo(ComponentConfig componentConfig, Element element) {
-            this.componentConfig = componentConfig;
+        ResourceInfo(Element element, String xPathParent) {
             this.loader = element.getAttribute("loader");
             this.location = element.getAttribute("location");
+        }
+
+        ResourceInfo(Map<String, Object> configMap, String xPath) {
+            this.loader = asString(configMap.get("loader"));
+            this.location = asString(configMap.get("location"));
+        }
+
+        /**
+         * Binds this resource to its component (called after the element has been built from XML or config overload).
+         *
+         * @param componentConfig the component owning this resource
+         */
+        void bind(ComponentConfig componentConfig) {
+            this.componentConfig = componentConfig;
         }
 
         /**
@@ -968,23 +1237,51 @@ public final class ComponentConfig {
         public String getLocation() {
             return location;
         }
+
+        @Override
+        public boolean allowMultipleSources() {
+            return false;
+        }
     }
 
     /**
      * An object that models the <code>&lt;resource-loader&gt;</code> element.
      * @see <code>ofbiz-component.xsd</code>
      */
-    public static final class ResourceLoaderInfo {
+    public static final class ResourceLoaderInfo extends AbstractConfigElement {
+        public static final String ELEMENT_NAME = "resource-loader";
+
         private final String name;
         private final String type;
         private final String prependEnv;
         private final String prefix;
 
-        private ResourceLoaderInfo(Element element) {
+        private ResourceLoaderInfo(Element element, String xPathParent) {
             this.name = element.getAttribute("name");
             this.type = element.getAttribute("type");
             this.prependEnv = element.getAttribute("prepend-env");
             this.prefix = element.getAttribute("prefix");
+        }
+
+        private ResourceLoaderInfo(Map<String, Object> configMap, String xPath) {
+            String name = asString(configMap.get("name"));
+            this.name = !name.isEmpty() ? name : getNameFromXPath(xPath);
+            this.type = asString(configMap.get("type"));
+            this.prependEnv = asString(configMap.get("prepend-env"));
+            this.prefix = asString(configMap.get("prefix"));
+        }
+
+        public static ResourceLoaderInfo loadFromXml(Element element, String xPathParent) {
+            return new ResourceLoaderInfo(element, xPathParent);
+        }
+
+        public static ResourceLoaderInfo loadFromConfig(Map<String, Object> configMap, String xPath) {
+            return new ResourceLoaderInfo(configMap, xPath);
+        }
+
+        @Override
+        public String getName() {
+            return name;
         }
     }
 
@@ -993,11 +1290,35 @@ public final class ComponentConfig {
      * @see <code>ofbiz-component.xsd</code>
      */
     public static final class ServiceResourceInfo extends ResourceInfo {
+        public static final String ELEMENT_NAME = "service-resource";
+
         private final String type;
 
-        private ServiceResourceInfo(ComponentConfig componentConfig, Element element) {
-            super(componentConfig, element);
+        private ServiceResourceInfo(Element element, String xPathParent) {
+            super(element, xPathParent);
             this.type = element.getAttribute("type");
+        }
+
+        private ServiceResourceInfo(Map<String, Object> configMap, String xPath) {
+            super(configMap, xPath);
+            this.type = asString(configMap.get("type"));
+        }
+
+        public static ServiceResourceInfo loadFromXml(Element element, String xPathParent) {
+            return new ServiceResourceInfo(element, xPathParent);
+        }
+
+        public static ServiceResourceInfo loadFromConfig(Map<String, Object> configMap, String xPath) {
+            return new ServiceResourceInfo(configMap, xPath);
+        }
+
+        public String getType() {
+            return type;
+        }
+
+        @Override
+        public String getName() {
+            return type + ":" + getLocation();
         }
     }
 
@@ -1006,8 +1327,27 @@ public final class ComponentConfig {
      * @see <code>ofbiz-component.xsd</code>
      */
     public static final class TestSuiteInfo extends ResourceInfo {
-        TestSuiteInfo(ComponentConfig componentConfig, Element element) {
-            super(componentConfig, element);
+        public static final String ELEMENT_NAME = "test-suite";
+
+        private TestSuiteInfo(Element element, String xPathParent) {
+            super(element, xPathParent);
+        }
+
+        private TestSuiteInfo(Map<String, Object> configMap, String xPath) {
+            super(configMap, xPath);
+        }
+
+        public static TestSuiteInfo loadFromXml(Element element, String xPathParent) {
+            return new TestSuiteInfo(element, xPathParent);
+        }
+
+        public static TestSuiteInfo loadFromConfig(Map<String, Object> configMap, String xPath) {
+            return new TestSuiteInfo(configMap, xPath);
+        }
+
+        @Override
+        public String getName() {
+            return getLocation();
         }
     }
 

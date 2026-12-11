@@ -31,6 +31,9 @@ import org.apache.ofbiz.base.component.ComponentConfig;
 import org.apache.ofbiz.base.component.ComponentException;
 import org.apache.ofbiz.base.component.ComponentLoaderConfig;
 import org.apache.ofbiz.base.component.ComponentLoaderConfig.ComponentDef;
+import org.apache.ofbiz.base.config.ConfigurationFactory;
+import org.apache.ofbiz.base.config.ConfigurationInterface;
+import org.apache.ofbiz.base.config.XmlConfigurationReader;
 import org.apache.ofbiz.base.start.Start;
 import org.apache.ofbiz.base.start.StartupCommand;
 import org.apache.ofbiz.base.util.Debug;
@@ -75,6 +78,7 @@ public class ComponentContainer implements Container {
             for (ComponentDef def: ComponentLoaderConfig.getRootComponents()) {
                 loadComponent(ofbizHome, def);
             }
+            loadComponentsFromConfigOverload();
             ComponentConfig.sortDependencies();
             UtilCache.declare(ComponentConfig.getAllCacheInfos().stream()
                     .map(ComponentConfig.CacheInfo::getDeclaration)
@@ -88,6 +92,29 @@ public class ComponentContainer implements Container {
     @Override
     public boolean start() {
         return loaded.get();
+    }
+
+    /**
+     * Loads the components declared only through the HOCON config overload, listed in the virtual
+     * {@code ofbiz-components.xml} resource ({@code ofbiz-components.ofbiz-components.component} entries).
+     * Components already loaded from the file system are skipped.
+     */
+    private static void loadComponentsFromConfigOverload() {
+        ConfigurationInterface config = ConfigurationFactory.getInstance();
+        config.registerResourceReader(ComponentLoaderConfig.COMPONENTS_LIST_XML_FILENAME,
+                XmlConfigurationReader.empty("ofbiz-components"));
+        List<ComponentLoaderConfig.ComponentDefInfo> definitions = ComponentLoaderConfig.ComponentListGetter.getInstance()
+                .getSubElementsAsListEntries(ComponentLoaderConfig.ComponentListGetter.ROOT_X_PATH, null,
+                        ComponentLoaderConfig.ComponentDefInfo.class);
+        for (ComponentLoaderConfig.ComponentDefInfo def : definitions) {
+            if (def.isEnabled() && !ComponentConfig.componentExists(def.getName())) {
+                try {
+                    ComponentConfig.getComponentConfig(def.getName(), def.getRootLocation());
+                } catch (ComponentException e) {
+                    Debug.logError("Cannot load component from config overload: " + def.getName() + " : " + e.getMessage(), MODULE);
+                }
+            }
+        }
     }
 
     /**
