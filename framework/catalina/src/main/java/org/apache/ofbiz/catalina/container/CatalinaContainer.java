@@ -21,6 +21,7 @@ package org.apache.ofbiz.catalina.container;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -41,6 +42,7 @@ import org.apache.catalina.Globals;
 import org.apache.catalina.Host;
 import org.apache.catalina.LifecycleException;
 import org.apache.catalina.Valve;
+import org.apache.catalina.Wrapper;
 import org.apache.catalina.authenticator.SingleSignOn;
 import org.apache.catalina.connector.Connector;
 import org.apache.catalina.core.StandardContext;
@@ -590,6 +592,11 @@ public class CatalinaContainer implements Container {
         StandardContext context = new StandardContext();
         context.setDefaultWebXml(System.getProperty("ofbiz.home") + "/framework/catalina/config/web.xml");
         Tomcat.initWebappDefaults(context);
+        if (ContainerConfig.getPropertyValue(configuration, "apps-disable-jsp-servlet", true)) {
+            // OFBiz serves no JSP; disable the JspServlet added by initWebappDefaults so that a file
+            // written in a static webapp (e.g. /images) can never be compiled and executed
+            removeJspServlet(context);
+        }
 
         String location = getWebappRootLocation(appInfo);
         boolean contextIsDistributable = isContextDistributable(configuration, appInfo);
@@ -648,6 +655,18 @@ public class CatalinaContainer implements Container {
         initParameters.entrySet().forEach(entry -> context.addParameter(entry.getKey(), entry.getValue()));
 
         return context;
+    }
+
+    /** Removes the JspServlet (added by {@code Tomcat.initWebappDefaults}) and all its mappings
+     * (e.g. {@code *.jsp}, {@code *.jspx}) from the context, before the context is started. */
+    private static void removeJspServlet(StandardContext context) {
+        Wrapper jspServlet = (Wrapper) context.findChild("jsp");
+        if (jspServlet != null) {
+            Arrays.stream(context.findServletMappings())
+                    .filter(mapping -> jspServlet.getName().equals(context.findServletMapping(mapping)))
+                    .forEach(context::removeServletMapping);
+            context.removeChild(jspServlet);
+        }
     }
 
     private static String getWebappRootLocation(ComponentConfig.WebappInfo appInfo) {
